@@ -1,18 +1,26 @@
 package main
 
 import (
-	"net/http"
-	"fmt"
-	"sync/atomic"
-	"encoding/json"
-	"strings"
-	
+	"database/sql"
+	database "github.com/Jake-Lawrence1f/chirpy_refresh/internal/database"
+	"github.com/google/uuid"
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
+	"log"
+	"net/http"
+	"os"
+	"sync/atomic"
+	"time"
 )
 
 type apiConfig struct {
 	fileserverHits atomic.Int32
+	queries        *database.Queries
+	platform       string
+	jwtSecret      string
+	polkaKey       string
 }
+
 type errResp struct {
 	Error string `json:"error"`
 }
@@ -21,91 +29,62 @@ type okResp struct {
 	CleanedBody string `json:"cleaned_body"`
 }
 
-func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cfg.fileserverHits.Add(1)
-		next.ServeHTTP(w, r)
-	})
+type User struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Email     string    `json:"email"`
+	IsChirpyRed  bool	`json:"is_chirpy_red"`
 }
 
-func (cfg *apiConfig) metricsHandler(w http.ResponseWriter, r *http.Request) {
-	hits := cfg.fileserverHits.Load()
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	html := fmt.Sprintf(`<html>
-  <body>
-    <h1>Welcome, Chirpy Admin</h1>
-    <p>Chirpy has been visited %d times!</p>
-  </body>
-</html>`, hits)
-
-	w.Write([]byte(html))
-}
-
-func (cfg *apiConfig) resetHandler(w http.ResponseWriter, r *http.Request) {
-	cfg.fileserverHits.Store(0)
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK"))
-}
-
-func (cfg *apiConfig) validateChirpHandler(w http.ResponseWriter, r *http.Request) {
-	type parameters struct {
-		Body string `json:"body"`
-	}
-	decoder := json.NewDecoder(r.Body)
-	params := parameters{}
-	err := decoder.Decode(&params)
-
-	if err != nil {
-		resp, _ := json.Marshal(errResp{Error: "Something went wrong"})
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(400)
-		w.Write(resp)
-		return 
-	}
-	if len(params.Body) > 140 {
-		resp, _ := json.Marshal(errResp{Error: "Chirp is too long"})
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write(resp)
-		return
-	}
-		bannedWords := []string{"kerfuffle", "sharbert", "fornax"}
-		cleanedWords := []string{}
-		splitWords := strings.Split(params.Body, " ")
-	
-		for _, splitWord := range splitWords {
-		formatLower := strings.ToLower(splitWord)
-		isBanned := false
-			for _, banned := range bannedWords {
-				if formatLower == banned {
-					isBanned = true
-					break
-				}
-		} 
-		if isBanned == true {
-			cleanedWords = append(cleanedWords, "****")
-		} else {
-		cleanedWords = append(cleanedWords, splitWord)
-		}
-	}
-		joinWords := strings.Join(cleanedWords, " ")
-		resp, _ := json.Marshal(okResp{CleanedBody: joinWords})
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(200)
-		w.Write(resp)
+type chirpResp struct {
+	ID        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Body      string    `json:"body"`
+	UserID    string    `json:"user_id"`
 }
 
 func main() {
-	mux := http.NewServeMux()
-	fs := http.FileServer(http.Dir("."))
-	apiCfg := &apiConfig{}
+	_ = godotenv.Load()
+	log.Println("PLATFORM:", os.Getenv("PLATFORM"))
 
-	mux.Handle("GET /app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", fs)))
-	mux.Handle("GET /admin/metrics", http.HandlerFunc(apiCfg.metricsHandler))
-	mux.Handle("POST /admin/reset", http.HandlerFunc(apiCfg.resetHandler))
-	mux.Handle("POST /api/validate_chirp", http.HandlerFunc(apiCfg.validateChirpHandler))
+	dbURL := os.Getenv("DB_URL")
+	db, err := sql.Open("postgres", dbURL)
+	if err != nil {
+		panic(err)
+	}
+
+	jwtSecret := os.Getenv("JWT_SECRET")
+	apiCfg := &apiConfig{
+		queries:   database.New(db),
+		platform:  os.Getenv("PLATFORM"),
+		jwtSecret: jwtSecret,
+		polkaKey:  os.Getenv("POLKA_KEY"),
+	}
+	log.Println("apiCfg.platform:", apiCfg.platform)
+
+	mux := http.NewServeMux()
+
+	const filepathRoot = "."
+	
+	fsHandler := apiCfg.middlewareMetricsInc(
+		http.StripPrefix("/app", http.FileServer(http.Dir(filepathRoot))),
+	)
+	mux.Handle("GET /app/", fsHandler)
+	
+	mux.HandleFunc("GET /admin/metrics", apiCfg.metricsHandler)
+	mux.HandleFunc("POST /admin/reset", apiCfg.resetHandler)
+	mux.HandleFunc("POST /api/users", apiCfg.createUser)
+	mux.HandleFunc("POST /api/chirps", apiCfg.createChirpHandler)
+	mux.HandleFunc("GET /api/chirps", apiCfg.getChirpsHandler)
+	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirpHandler)
+	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
+	mux.HandleFunc("POST /api/refresh", apiCfg.handlerRefresh)
+	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
+	mux.HandleFunc("PUT /api/users", apiCfg.handlerUsersUpdate)
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.deleteChirpHandler)
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.userUpgradeHandler)
 
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -114,8 +93,8 @@ func main() {
 	})
 
 	srv := http.Server{
-		Addr:   ":8080",
-		Handler: mux, 
+		Addr:    ":8080",
+		Handler: mux,
 	}
 
 	if err := srv.ListenAndServe(); err != nil {
